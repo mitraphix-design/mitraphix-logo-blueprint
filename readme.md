@@ -1,15 +1,12 @@
 # Mitraphix Logo Blueprint - Professional Edition (v2.0 Pro) 🚀
 
-A professional-grade Adobe Illustrator ExtendScript designed to instantly generate comprehensive, studio-grade construction sheets, geometric grids, and metadata specifications for vector logos.
-
-![Mitraphix Logo Blueprint Preview](screenshot.png)
-
-## 📥 Download Latest Release
 [![Download v2.0.0](https://img.shields.io/badge/Download-v2.0.0--Stable-blue?style=for-the-badge&logo=gitlab)](https://gitlab.com/mitraphix/mitraphix-logo-blueprint/-/releases)
+
+A professional-grade Adobe Illustrator ExtendScript designed to instantly generate comprehensive, studio-grade construction sheets, geometric grids, and metadata specifications for vector logos.
 
 > 🚀 **[Click Here to Download the Latest Script from GitLab Releases](https://gitlab.com/mitraphix/mitraphix-logo-blueprint/-/releases)**
 
-Built by **[Mitraphix Design](https://gitlab.com/mitraphix)**, this tool is optimized for precision, speed, and seamless integration into your daily branding and presentation workflows.
+![Mitraphix Logo Blueprint Preview](screenshot.png)
 
 ---
 
@@ -90,6 +87,14 @@ This script is natively optimized for a seamless, identical experience across bo
 *   **Platform:** Mac & Windows Compatible
 *   **Window Type:** Dialog (Modal)
 *   **State Management:** Preview layers are safely removed upon cancellation (`Window.onClose`), ensuring active documents are never left cluttered with preview remnants.
+
+---
+
+## 🆕 What's New in Recent Updates
+
+*   **Bulletproof Document Duplication:** The "New Document" workflow now uses robust cross-platform path normalization, guaranteeing reliable file copying and preventing duplicate file handle conflicts or Illustrator freezing (PARM errors).
+*   **Safe Preview State Management:** Eliminated intermittent Illustrator crashes during preview generation. Replaced history-altering undo calls with direct, safe layer removal to maintain perfect COM object pointer integrity.
+*   **Intelligent Object Tracking:** Implemented a failsafe selection recovery system to ensure your vector selections are never lost after closing the settings dialog.
 
 ---
 

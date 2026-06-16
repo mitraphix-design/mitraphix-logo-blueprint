@@ -126,18 +126,32 @@
         }
 
         var doc = app.activeDocument;
+        // Capture selection BEFORE dialog opens so it is never lost to undo/cleanup
         var selection = doc.selection;
         if (!selection || selection.length === 0) {
             alert("Please select the logo vector objects.");
             return;
         }
 
+        // showMainDialog returns options when OK is pressed, or null on Cancel
+        // Preview cleanup happens inside showMainDialog via direct layer.remove() — no undo involved.
         var options = showMainDialog(doc, selection);
         if (!options) return;
 
         savePrefs(options);
 
-        var originalFile = new File(doc.fullName);
+        // After dialog closes, re-acquire selection. The preview layer was removed directly (no undo),
+        // so all item references in 'selection' are still valid.
+        var activeSelection = doc.selection;
+        if (!activeSelection || activeSelection.length === 0) {
+            // Fallback: use the original selection captured before the dialog
+            activeSelection = selection;
+        }
+        if (!activeSelection || activeSelection.length === 0) {
+            alert("Selection was lost. Please re-select the logo and run again.");
+            return;
+        }
+
         var isNewDoc = (options.docDest === "New Document");
 
         if (isNewDoc) {
@@ -146,46 +160,107 @@
                 return;
             }
 
-            // Temporarily rename selected items to preserve selection across disk copy & open
-            var originalNames = [];
-            for (var i = 0; i < selection.length; i++) {
-                originalNames.push(selection[i].name);
-                selection[i].name = "__TEMP_SELECT_" + i;
+            // Build the construction filename
+            var baseName = doc.name.replace(/\.[^\.]+$/, "");
+            var cSuffix = "_Construction";
+            if (baseName.slice(-cSuffix.length) === cSuffix) {
+                baseName = baseName.slice(0, -cSuffix.length);
             }
+            var newName = baseName + "_Construction.ai";
 
-            try {
-                doc.save();
-            } catch(e) {
-                // Restore names on failure
-                for (var i = 0; i < selection.length; i++) {
-                    selection[i].name = originalNames[i];
+            // Build construction file path using absoluteURI for cross-platform reliability
+            var constructionFile = new File(doc.path.absoluteURI + "/" + newName);
+            // Build original file reference
+            var originalFile = new File(doc.path.absoluteURI + "/" + doc.name);
+
+            // === SELF-DETECTION: Are we already inside the construction document? ===
+            // Compare by filename (most reliable, avoids all path-format issues)
+            if (doc.name === newName) {
+                // Running from within the construction file itself — run in current document mode
+                try {
+                    executeAutomator(doc, activeSelection, options);
+                } catch(ex_curr) {
+                    alert("Error running LogoBlueprint: " + ex_curr.message);
                 }
-                alert("Failed to save the active document. Check folder permissions.\n" + e.message);
+                app.redraw();
                 return;
             }
 
-            var baseName = doc.name.replace(/\.[^\.]+$/, "");
-            var suffix = "_Construction";
-            if (baseName.slice(-suffix.length) === suffix) {
-                baseName = baseName.slice(0, -suffix.length);
+            // === CLOSE any open copies of the construction document ===
+            // Use File.name comparison (reliable across all path formats)
+            var docsToClose = [];
+            for (var d = 0; d < app.documents.length; d++) {
+                try {
+                    if (app.documents[d].name === newName) {
+                        docsToClose.push(app.documents[d]);
+                    }
+                } catch(ex_iter) {}
             }
-            var newName = baseName + "_Construction.ai";
-            var constructionFile = new File(doc.path + "/" + newName);
+            for (var c = 0; c < docsToClose.length; c++) {
+                try {
+                    docsToClose[c].close(SaveOptions.DONOTSAVECHANGES);
+                } catch(ex_close) {}
+            }
+            if (docsToClose.length > 0) {
+                $.sleep(500); // Give OS time to release file handles
+            }
+
+            // === DELETE existing construction file before copying ===
+            // File.copy returns false if target exists on some AI/OS combinations
+            if (constructionFile.exists) {
+                try { constructionFile.remove(); } catch(ex_rem) {}
+                $.sleep(200); // Let the file system sync
+            }
+
+            // === RENAME selected items with temp names (to survive the file copy) ===
+            var originalNames = [];
+            for (var i = 0; i < activeSelection.length; i++) {
+                originalNames.push(activeSelection[i].name);
+                activeSelection[i].name = "__TEMP_SELECT_" + i;
+            }
+
+            // Save source doc so temp names are baked into the file on disk
+            try {
+                doc.save();
+            } catch(e) {
+                for (var i = 0; i < activeSelection.length; i++) {
+                    activeSelection[i].name = originalNames[i];
+                }
+                alert("Failed to save the source document.\n" + e.message);
+                return;
+            }
 
             try {
-                originalFile.copy(constructionFile);
-                
-                // Restore names in the original document immediately after copying is complete
-                for (var i = 0; i < selection.length; i++) {
-                    selection[i].name = originalNames[i];
+                var copySuccess = originalFile.copy(constructionFile);
+                if (!copySuccess) {
+                    throw new Error("File copy failed. Close '" + newName + "' if it is open elsewhere, then try again.");
                 }
-                doc.saved = true;
 
-                var copyDoc = app.open(constructionFile);
-                
-                // Recover selection in copyDoc using temporary names
+                // Restore original names in source doc immediately
+                for (var i = 0; i < activeSelection.length; i++) {
+                    activeSelection[i].name = originalNames[i];
+                }
+                doc.saved = true; // Suppress Illustrator's "modified" prompt when switching
+
+                // === SAFE OPEN: Never call app.open() on an already-open file ===
+                var copyDoc = null;
+                for (var od = 0; od < app.documents.length; od++) {
+                    try {
+                        if (app.documents[od].name === newName) {
+                            copyDoc = app.documents[od];
+                            break;
+                        }
+                    } catch(ex_od) {}
+                }
+                if (!copyDoc) {
+                    copyDoc = app.open(constructionFile);
+                } else {
+                    app.activeDocument = copyDoc;
+                }
+
+                // Recover selection in copyDoc by finding temp-named items
                 var copySelection = [];
-                for (var i = 0; i < selection.length; i++) {
+                for (var i = 0; i < originalNames.length; i++) {
                     try {
                         var foundItem = copyDoc.pageItems.getByName("__TEMP_SELECT_" + i);
                         foundItem.selected = true;
@@ -193,24 +268,38 @@
                         copySelection.push(foundItem);
                     } catch(e_find) {}
                 }
-                
+
+                if (copySelection.length === 0) {
+                    // Temp-named items not found in copy — this means the save/copy did not
+                    // capture the renamed items. Restore source doc and abort cleanly.
+                    for (var i = 0; i < activeSelection.length; i++) {
+                        try { activeSelection[i].name = originalNames[i]; } catch(e_r) {}
+                    }
+                    try { doc.saved = true; } catch(e_s) {}
+                    alert("Could not locate the selected items in the construction file.\nPlease make sure all selected objects are saved (not in an unsaved state) and try again.");
+                    return;
+                }
+
                 executeAutomator(copyDoc, copySelection, options);
                 copyDoc.save();
+
             } catch(e) {
-                // In case of error, restore names in original document
-                for (var i = 0; i < selection.length; i++) {
-                    selection[i].name = originalNames[i];
+                // Restore names in source doc on failure
+                for (var i = 0; i < activeSelection.length; i++) {
+                    try { activeSelection[i].name = originalNames[i]; } catch(e_r) {}
                 }
-                doc.saved = true;
-                alert("Failed to duplicate file. Check folder permissions.\n" + e.message);
+                try { doc.saved = true; } catch(e_s) {}
+                alert("New Document failed: " + e.message);
             }
+
         } else {
             try {
-                executeAutomator(doc, selection, options);
+                executeAutomator(doc, activeSelection, options);
             } catch(e) {
                 alert("Error running LogoBlueprint: " + e.message);
             }
         }
+
         app.redraw();
     }
 
@@ -234,13 +323,20 @@
         var previewLayerName = null;
         function cleanupPreview() {
             if (previewActive) {
+                // Remove the preview layer directly — NEVER use app.undo().
+                // app.undo() invalidates COM object references held in the selection array,
+                // causing Illustrator to crash when code later accesses activeSelection[i].name.
+                // Direct layer removal (matching the Old Script) is safe and does not touch
+                // Illustrator's history stack or any existing object references.
+                prepareActiveLayer(doc);
                 if (previewLayerName) {
                     try {
                         var l = doc.layers.getByName(previewLayerName);
+                        l.locked = false;
                         l.remove();
                     } catch(e) {}
-                    previewLayerName = null;
                 }
+                previewLayerName = null;
                 previewActive = false;
             }
         }
@@ -363,7 +459,65 @@
         gHandShape.add("statictext", undefined, "Size:");
         var etNodeSize = gHandShape.add("edittext", undefined, prefs.nodeSize);
         etNodeSize.characters = 4;
-        etNodeSize.onChange = onControlChange;
+        
+        // Input Validation: Restrict to numeric values and decimals. Block alphabets and special characters.
+        etNodeSize.onChanging = function() {
+            var val = etNodeSize.text;
+            var cleaned = val.replace(/[^0-9\.]/g, "");
+            var dotIdx = cleaned.indexOf(".");
+            if (dotIdx !== -1) {
+                cleaned = cleaned.substring(0, dotIdx + 1) + cleaned.substring(dotIdx + 1).replace(/\./g, "");
+            }
+            if (val !== cleaned) {
+                etNodeSize.text = cleaned;
+            }
+        };
+
+        etNodeSize.onChange = function() {
+            var val = parseFloat(etNodeSize.text);
+            if (isNaN(val) || val <= 0) {
+                etNodeSize.text = "2.5";
+            } else {
+                etNodeSize.text = parseFloat(val.toFixed(2)).toString();
+            }
+            onControlChange();
+        };
+
+        etNodeSize.addEventListener("keydown", function(event) {
+            var isUp = (event.keyName === "Up");
+            var isDown = (event.keyName === "Down");
+            
+            if (isUp || isDown) {
+                event.preventDefault();
+                
+                var val = parseFloat(etNodeSize.text);
+                if (isNaN(val)) val = 2.5;
+                
+                var interval = 1.0;
+                if (event.shiftKey) {
+                    interval = 0.25;
+                } else if (event.altKey) {
+                    interval = 0.5;
+                }
+                
+                var tol = 1e-4;
+                var remainder = val % interval;
+                var newV;
+                if (Math.abs(remainder) < tol || Math.abs(remainder - interval) < tol) {
+                    newV = isUp ? val + interval : val - interval;
+                } else {
+                    if (isUp) {
+                        newV = Math.ceil(val / interval) * interval;
+                    } else {
+                        newV = Math.floor(val / interval) * interval;
+                    }
+                }
+                
+                if (newV < 0.1) newV = 0.1;
+                etNodeSize.text = parseFloat(newV.toFixed(2)).toString();
+                onControlChange();
+            }
+        });
 
         // Module: Proportions
         var pProp = win.add("panel", undefined, "4. Proportion Grid System");
@@ -428,6 +582,12 @@
         var btnCancel = gBtn.add("button", undefined, "Cancel", {name: "cancel"});
         var btnOk = gBtn.add("button", undefined, "Generate Sheet", {name: "ok"});
 
+        var dialogOptions = null;
+        btnOk.onClick = function() {
+            dialogOptions = getDialogOptions();
+            win.close(1);
+        };
+
         function getDialogOptions() {
             return {
                 docDest: rDocCur.value ? "Current Document" : "New Document",
@@ -453,17 +613,21 @@
         };
 
         var result = win.show();
+        // Clean up preview layer before returning options.
         cleanupPreview();
         app.redraw();
-        
-        if (result === 1) {
-            return getDialogOptions();
+
+        if (result === 1 && dialogOptions) {
+            return dialogOptions;
         }
         return null;
     }
 
     // --- Execution Pipeline ---
     function executeAutomator(doc, selection, options, isPreview) {
+        // Ensure active layer is visible, unlocked, and safe before creating any layers
+        prepareActiveLayer(doc);
+
         initColors(doc); // Ensure CONFIG.COLORS matches the target document's space
         var bounds = getSelectionBounds(selection);
         
@@ -495,6 +659,24 @@
 
         CONFIG.NODE_SIZE = parseFloat(options.nodeSize);
         if (isNaN(CONFIG.NODE_SIZE) || CONFIG.NODE_SIZE <= 0) CONFIG.NODE_SIZE = 2.5;
+
+        // Dynamically find suffix based on existing layers to preserve previous generations
+        var suffix = "";
+        try {
+            var testL = doc.layers.getByName(CONFIG.LAYER_NAME);
+            var idx = 1;
+            while (true) {
+                try {
+                    doc.layers.getByName(CONFIG.LAYER_NAME + "_" + idx);
+                    idx++;
+                } catch(ex) {
+                    suffix = "_" + idx;
+                    break;
+                }
+            }
+        } catch(e) {
+            suffix = "";
+        }
 
         var ab = doc.artboards[doc.artboards.getActiveArtboardIndex()];
         var abRect = ab.artboardRect;
@@ -550,7 +732,7 @@
 
         // Add Off-White Background and Title
         if (options.drawBackground && !isPreview) {
-            var bgLayer = getOrCreateLayer(doc, "PRESENTATION_BG", selection);
+            var bgLayer = getOrCreateLayer(doc, "PRESENTATION_BG" + suffix, selection);
             bgLayer.locked = false;
             
             var bg = bgLayer.pathItems.rectangle(abRect[1], abRect[0], totalW, totalH);
@@ -574,7 +756,7 @@
             bgLayer.locked = true;
         }
 
-        var targetLayer = getOrCreateLayer(doc, CONFIG.LAYER_NAME, selection);
+        var targetLayer = getOrCreateLayer(doc, CONFIG.LAYER_NAME + suffix, selection);
         targetLayer.printable = true;
 
         if (options.grid) drawGeometricConstruction(selection, targetLayer, bounds, options);
@@ -583,12 +765,12 @@
         
         var colorLayer = null;
         if (options.colors && !isPreview) {
-            colorLayer = extractAndDrawColors(selection, doc, bounds, abRect, options);
+            colorLayer = extractAndDrawColors(selection, doc, bounds, abRect, options, suffix);
         }
         
         var typeLayer = null;
         if (options.type && !isPreview) {
-            typeLayer = handleTypographyMetadata(selection, doc, bounds, abRect, options);
+            typeLayer = handleTypographyMetadata(selection, doc, bounds, abRect, options, suffix);
         }
 
         // Order the layers explicitly: Top to bottom: CONSTRUCTION_LAYER -> COLOR_DNA -> TYPOGRAPHY_METADATA
@@ -1019,15 +1201,30 @@
                 var belongsToExisting = false;
                 for (var c = 0; c < candidateCircles.length; c++) {
                     var circle = candidateCircles[c];
-                    var midX = 0.125 * seg.P0[0] + 0.375 * seg.P1[0] + 0.375 * seg.P2[0] + 0.125 * seg.P3[0];
-                    var midY = 0.125 * seg.P0[1] + 0.375 * seg.P1[1] + 0.375 * seg.P2[1] + 0.125 * seg.P3[1];
-                    var d0 = Math.sqrt((seg.P0[0] - circle.Cx)*(seg.P0[0] - circle.Cx) + (seg.P0[1] - circle.Cy)*(seg.P0[1] - circle.Cy));
-                    var d3 = Math.sqrt((seg.P3[0] - circle.Cx)*(seg.P3[0] - circle.Cx) + (seg.P3[1] - circle.Cy)*(seg.P3[1] - circle.Cy));
-                    var dM = Math.sqrt((midX - circle.Cx)*(midX - circle.Cx) + (midY - circle.Cy)*(midY - circle.Cy));
-                    var tol = Math.max(1.5, circle.R * 0.05); 
-                    if (Math.abs(d0 - circle.R) < tol && Math.abs(d3 - circle.R) < tol && Math.abs(dM - circle.R) < tol) {
-                        belongsToExisting = true;
-                        break;
+                    var tol = Math.max(1.5, circle.R * 0.05);
+                    var minD = Math.max(0, circle.R - tol);
+                    var maxD = circle.R + tol;
+                    var minDSq = minD * minD;
+                    var maxDSq = maxD * maxD;
+                    
+                    var dx0 = seg.P0[0] - circle.Cx;
+                    var dy0 = seg.P0[1] - circle.Cy;
+                    var distSq0 = dx0*dx0 + dy0*dy0;
+                    if (distSq0 >= minDSq && distSq0 <= maxDSq) {
+                        var dx3 = seg.P3[0] - circle.Cx;
+                        var dy3 = seg.P3[1] - circle.Cy;
+                        var distSq3 = dx3*dx3 + dy3*dy3;
+                        if (distSq3 >= minDSq && distSq3 <= maxDSq) {
+                            var midX = 0.125 * seg.P0[0] + 0.375 * seg.P1[0] + 0.375 * seg.P2[0] + 0.125 * seg.P3[0];
+                            var midY = 0.125 * seg.P0[1] + 0.375 * seg.P1[1] + 0.375 * seg.P2[1] + 0.125 * seg.P3[1];
+                            var dxM = midX - circle.Cx;
+                            var dyM = midY - circle.Cy;
+                            var distSqM = dxM*dxM + dyM*dyM;
+                            if (distSqM >= minDSq && distSqM <= maxDSq) {
+                                belongsToExisting = true;
+                                break;
+                            }
+                        }
                     }
                 }
                 if (!belongsToExisting) {
@@ -1127,21 +1324,26 @@
 
     function addCandidateCircle(Cx, Cy, R, candidateCircles) {
         var isDuplicate = false;
+        var rDiffMax = Math.max(2, R * 0.03);
         for (var i = 0; i < candidateCircles.length; i++) {
             var dc = candidateCircles[i];
-            var dist = Math.sqrt((dc.Cx - Cx)*(dc.Cx - Cx) + (dc.Cy - Cy)*(dc.Cy - Cy));
             var rDiff = Math.abs(dc.R - R);
-            
-            if (dist < Math.max(3, R * 0.04) && rDiff < Math.max(2, R * 0.03)) {
-                dc.sumCx += Cx;
-                dc.sumCy += Cy;
-                dc.sumR  += R;
-                dc.count++;
-                dc.Cx = dc.sumCx / dc.count;
-                dc.Cy = dc.sumCy / dc.count;
-                dc.R  = dc.sumR  / dc.count;
-                isDuplicate = true;
-                break;
+            if (rDiff < rDiffMax) {
+                var dx = dc.Cx - Cx;
+                var dy = dc.Cy - Cy;
+                var distSq = dx*dx + dy*dy;
+                var maxDist = Math.max(3, R * 0.04);
+                if (distSq < maxDist * maxDist) {
+                    dc.sumCx += Cx;
+                    dc.sumCy += Cy;
+                    dc.sumR  += R;
+                    dc.count++;
+                    dc.Cx = dc.sumCx / dc.count;
+                    dc.Cy = dc.sumCy / dc.count;
+                    dc.R  = dc.sumR  / dc.count;
+                    isDuplicate = true;
+                    break;
+                }
             }
         }
         if (!isDuplicate) {
@@ -1448,7 +1650,7 @@
         }
     }
 
-    function extractAndDrawColors(selection, doc, bounds, abRect, options) {
+    function extractAndDrawColors(selection, doc, bounds, abRect, options, suffix) {
         var layer = null;
         try {
             var colors = [];
@@ -1457,7 +1659,7 @@
             
             if (uniqueColors.length === 0) return null;
             
-            layer = getOrCreateLayer(doc, "COLOR_DNA", selection);
+            layer = getOrCreateLayer(doc, "COLOR_DNA" + suffix, selection);
             var group = layer.groupItems.add();
             group.name = "COLOR_PALETTE";
 
@@ -1734,10 +1936,10 @@
     }
 
     // --- Module: Typography ---
-    function handleTypographyMetadata(selection, doc, bounds, abRect, options) {
+    function handleTypographyMetadata(selection, doc, bounds, abRect, options, suffix) {
         var layer = null;
         try {
-            layer = getOrCreateLayer(doc, "TYPOGRAPHY_METADATA", selection);
+            layer = getOrCreateLayer(doc, "TYPOGRAPHY_METADATA" + suffix, selection);
             var group = layer.groupItems.add(); group.name = "CUSTOMIZATION_TAGS";
 
             var boxW = 350;
@@ -1775,42 +1977,30 @@
             l.locked = false;
             l.visible = true;
             
-            // Check if any selected item is inside this layer
-            var hasSelection = false;
+            var safeItems = [];
             if (selection) {
-                for (var i = 0; i < selection.length; i++) {
-                    var item = selection[i];
-                    var p = item;
-                    while (p && p.typename !== "Document") {
-                        if (p.typename === "Layer" && p.name === name) {
-                            hasSelection = true;
+                for (var s = 0; s < selection.length; s++) {
+                    var p = selection[s];
+                    while (p && p.typename !== 'Document') {
+                        if (p.typename === 'Layer' && p.name === name) {
+                            safeItems.push(selection[s]);
                             break;
                         }
                         p = p.parent;
                     }
-                    if (hasSelection) break;
                 }
             }
             
-            if (hasSelection) {
-                // Suffix loop to find/create a safe alternative layer
-                var idx = 1;
-                while (true) {
-                    try {
-                        l = doc.layers.getByName(name + "_" + idx);
-                        l.locked = false;
-                        l.visible = true;
-                        while (l.pageItems.length > 0) { l.pageItems[0].remove(); }
-                        break;
-                    } catch(e) {
-                        l = doc.layers.add();
-                        l.name = name + "_" + idx;
-                        break;
-                    }
-                }
-            } else {
-                while (l.pageItems.length > 0) {
-                    l.pageItems[0].remove();
+            var preserveMap = {};
+            for (var k = 0; k < safeItems.length; k++) {
+                preserveMap[safeItems[k].uuid || safeItems[k].name] = true;
+            }
+            
+            for (var i = l.pageItems.length - 1; i >= 0; i--) {
+                var item = l.pageItems[i];
+                if (!preserveMap[item.uuid || item.name]) {
+                    item.locked = false; // Unlock the item before removing it to prevent "Target layer cannot be modified"
+                    item.remove();
                 }
             }
         } catch (e) { 
@@ -1820,6 +2010,40 @@
         l.locked = false;
         l.visible = true;
         return l;
+    }
+
+    function prepareActiveLayer(doc) {
+        try {
+            var safeLayer = null;
+            for (var k = doc.layers.length - 1; k >= 0; k--) {
+                var layer = doc.layers[k];
+                var lName = layer.name;
+                if (!layer.locked && layer.visible &&
+                    lName.indexOf("CONSTRUCTION_LAYER") !== 0 &&
+                    lName.indexOf("COLOR_DNA") !== 0 &&
+                    lName.indexOf("TYPOGRAPHY_METADATA") !== 0 &&
+                    lName.indexOf("PRESENTATION_BG") !== 0) {
+                    safeLayer = layer;
+                    break;
+                }
+            }
+            if (!safeLayer) {
+                for (var k = 0; k < doc.layers.length; k++) {
+                    if (!doc.layers[k].locked && doc.layers[k].visible) {
+                        safeLayer = doc.layers[k];
+                        break;
+                    }
+                }
+            }
+            if (!safeLayer && doc.layers.length > 0) {
+                doc.layers[0].locked = false;
+                doc.layers[0].visible = true;
+                safeLayer = doc.layers[0];
+            }
+            if (safeLayer) {
+                doc.activeLayer = safeLayer;
+            }
+        } catch(e) {}
     }
 
     function getSelectionBounds(sel) {
