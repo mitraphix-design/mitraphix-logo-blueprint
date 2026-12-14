@@ -6,6 +6,14 @@ A professional-grade Adobe Illustrator ExtendScript designed to instantly genera
 
 > 🚀 **[Click Here to Download the Latest Script from GitLab Releases](https://gitlab.com/mitraphix/mitraphix-logo-blueprint/-/releases)**
 
+## 🎬 Video Demonstration
+
+[![Mitraphix Logo Blueprint Video Demonstration](https://img.youtube.com/vi/Nz-PfDUujXM/hqdefault.jpg)](https://youtu.be/Nz-PfDUujXM)
+
+Click the thumbnail above to watch the demonstration on YouTube.
+
+## 🖥️ Interface Preview
+
 ![Mitraphix Logo Blueprint Preview](screenshot.png)
 
 ---
